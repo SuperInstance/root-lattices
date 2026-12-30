@@ -8,7 +8,9 @@ They are the most symmetric lattices in low dimensions; E8 is provably the
 densest sphere packing in 8-D (Viazovska 2016) and the classic vector
 quantizer. Nearest-point algorithms here are exact combinatorial procedures
 (rounding + parity correction, Conway & Sloane), not generic floating-point
-basis machinery — so they can carry certificates.
+basis machinery — the lattice point returned is the true nearest point, so
+they can carry certificates. The *checks* around them run in f64 with a
+1e-9 tolerance; see [Precision](#precision).
 
 ## Measured (examples/demo.rs, 100k random points each, certificate verified every time)
 | lattice | covering radius | worst observed | mean dist^2 | kissing number |
@@ -38,11 +40,31 @@ quantization error). Note: the A_n covering radius here is sqrt(n/(n+1))
 sqrt(n(n+2)/(12(n+1))) belongs to a different normalization; our test suite
 caught exactly that confusion during development.
 
+## Precision
+Everything in this crate is f64, and the checks around the (exact)
+nearest-point procedure use an absolute tolerance of 1e-9:
+
+- `Lattice::contains` treats a coordinate as an integer — or, for the E8
+  coset, a half-integer — when it lies within 1e-9 of one. A point up to
+  1e-9 away from the lattice is therefore reported as contained:
+  `D(4).contains(&[1.0 + 5e-10, 2.0, 3.0, 4.0])` is `true`, although that
+  point is not in D4 exactly. Near the boundary the answer depends on the
+  tolerance.
+- `CvpCertificate::verify` compares the stored squared distance, the
+  covering radius and the local-optimality margins with the same 1e-9
+  tolerance.
+
+For a tolerance-free membership decision use `Lattice::contains_exact`
+(integer points) and `Lattice::contains_exact_half` (points of the form
+`m + 1/2`); both are exact integer arithmetic, with no tolerance.
+
 ## Limitations
 - Only A_n / D_n / E8 (no E6/E7, no Leech, no arbitrary bases — for those
   see `lll-certified` for reduction; generic CVP is NP-hard and this crate
   does not pretend otherwise).
-- f64 coordinates; lattice points themselves are integers/half-integers.
+- f64 coordinates with a 1e-9 tolerance in the membership and certificate
+  checks; the lattice points themselves are integers/half-integers, and
+  `contains_exact` / `contains_exact_half` decide membership exactly.
 
 ## What goes with this
 `lll-certified` (reduce a general basis first), `gaussian-eisenstein`

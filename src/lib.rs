@@ -1,15 +1,33 @@
 //! Root lattices A_n, D_n, E8: nearest-lattice-point quantization with
-//! checkable CVP certificates.
+//! checkable CVP certificates. Coordinates are `f64`; membership and
+//! certificate checks use a `1e-9` tolerance.
 //!
 //! Root lattices are the densest, most symmetric lattices in low dimensions
 //! and the workhorses of vector quantization (E8 is provably the densest
 //! sphere packing in 8-D, Viazovska 2016). General lattice libraries bury
 //! them inside floating-point basis machinery; nearest-point algorithms for
 //! A_n / D_n / E8 are actually *exact combinatorial* procedures (rounding
-//! plus a parity correction). This crate implements those procedures
-//! directly, returns a certificate a checker can verify without trusting
-//! the quantizer, and states covering radii so "how bad can quantization
-//! error be" is a theorem, not a hope.
+//! plus a parity correction) — the returned lattice point is the true
+//! nearest point, not a floating-point approximation. This crate implements
+//! those procedures directly, returns a certificate a checker can verify
+//! without trusting the quantizer, and states covering radii so "how bad
+//! can quantization error be" is a theorem, not a hope.
+//!
+//! # Precision
+//!
+//! Everything here is `f64`. The *nearest-point procedure* is exact; the
+//! *checks* are tolerance based:
+//!
+//! - [`Lattice::contains`] treats a coordinate as an integer (or, for the
+//!   E8 coset, as a half-integer) when it lies within `1e-9` of one, so a
+//!   point less than `1e-9` away from the lattice is reported as contained.
+//! - [`CvpCertificate::verify`] compares the stored squared distance, the
+//!   covering radius and the local-optimality margins with an absolute
+//!   tolerance of `1e-9`.
+//!
+//! For a tolerance-free membership decision use [`Lattice::contains_exact`]
+//! (integer points) and [`Lattice::contains_exact_half`] (half-integer
+//! points), which work in exact integer arithmetic.
 //!
 //! # Certificate semantics
 //! [`CvpCertificate`] carries the lattice point, the squared distance, and
@@ -69,6 +87,28 @@ impl Lattice {
             Lattice::E8 => 1.0,
         }
     }
+    /// Membership test with an absolute tolerance of `1e-9`.
+    ///
+    /// A coordinate is treated as an integer (or, for the E8 coset, as a
+    /// half-integer) when it lies within `1e-9` of one, so a point that is
+    /// less than `1e-9` away from the lattice is reported as contained:
+    /// `Lattice::D(4).contains(&[1.0 + 5e-10, 2.0, 3.0, 4.0])` is `true`
+    /// even though that point is not in D4 exactly. Near the boundary the
+    /// answer therefore depends on the tolerance: points closer than
+    /// `1e-9` to the lattice are accepted, points farther away are
+    /// rejected.
+    ///
+    /// Use [`Lattice::contains_exact`] or
+    /// [`Lattice::contains_exact_half`] for a tolerance-free decision on
+    /// integer / half-integer points.
+    ///
+    /// ```
+    /// use root_lattices::Lattice;
+    /// // Within the 1e-9 tolerance, so reported as contained.
+    /// assert!(Lattice::D(4).contains(&[1.0 + 5e-10, 2.0, 3.0, 4.0]));
+    /// // Beyond it, so rejected.
+    /// assert!(!Lattice::D(4).contains(&[1.0 + 1e-6, 2.0, 3.0, 4.0]));
+    /// ```
     pub fn contains(&self, x: &[f64]) -> bool {
         if x.len() != self.dim() {
             return false;
@@ -88,6 +128,74 @@ impl Lattice {
             }
         }
     }
+    /// Exact membership test for integer points — no tolerance.
+    ///
+    /// `x` holds the coordinates of the point itself (integers). The test is
+    /// exact integer arithmetic:
+    ///
+    /// - `A_n`: the coordinates sum to zero.
+    /// - `D_n`: the coordinates sum to an even number.
+    /// - `E8`: the integer points of E8 are the `D_8` points, i.e. the
+    ///   coordinates sum to an even number.
+    ///
+    /// A point that is not an integer (say `1 + 5e-10`) is not a
+    /// lattice point at all and therefore not representable in this API;
+    /// use [`Lattice::contains_exact_half`] for the half-integer coset of
+    /// E8.
+    ///
+    /// ```
+    /// use root_lattices::Lattice;
+    /// assert!(Lattice::D(4).contains_exact(&[1, 2, 3, 4])); // even sum
+    /// assert!(!Lattice::D(4).contains_exact(&[1, 2, 3, 5])); // odd sum
+    /// assert!(Lattice::A(2).contains_exact(&[1, -1, 0])); // zero sum
+    /// ```
+    pub fn contains_exact(&self, x: &[i128]) -> bool {
+        if x.len() != self.dim() {
+            return false;
+        }
+        match self {
+            // A sum that overflows i128 is nonzero, so it is not in A_n.
+            Lattice::A(_) => x.iter().try_fold(0i128, |a, &b| a.checked_add(b)) == Some(0),
+            Lattice::D(_) | Lattice::E8 => sum_parity(x) == 0,
+        }
+    }
+
+    /// Exact membership test for half-integer points — no tolerance.
+    ///
+    /// The point tested is `m_i + 1/2` in every coordinate, where `m` is
+    /// the integer vector given here. Only E8 has half-integer points (the
+    /// `D_8 + (1/2,...,1/2)` coset); for `A_n` and `D_n` this is always
+    /// `false`.
+    ///
+    /// The half-integer points of E8 are in the lattice exactly when the
+    /// integer parts sum to an even number.
+    ///
+    /// ```
+    /// use root_lattices::Lattice;
+    /// // (1/2, ..., 1/2) is in E8, (3/2, 1/2, ..., 1/2) is not.
+    /// assert!(Lattice::E8.contains_exact_half(&[0; 8]));
+    /// assert!(!Lattice::E8.contains_exact_half(&[1, 0, 0, 0, 0, 0, 0, 0]));
+    /// // A_n and D_n have no half-integer points.
+    /// assert!(!Lattice::D(4).contains_exact_half(&[0; 4]));
+    /// ```
+    pub fn contains_exact_half(&self, m: &[i128]) -> bool {
+        if m.len() != self.dim() {
+            return false;
+        }
+        match self {
+            Lattice::E8 => sum_parity(m) == 0,
+            Lattice::A(_) | Lattice::D(_) => false,
+        }
+    }
+}
+
+/// Parity of the coordinate sum: 0 for an even sum, 1 for an odd one.
+/// The sum is wrapped, which preserves parity because the wrapping modulus
+/// (`2^128`) is even.
+fn sum_parity(x: &[i128]) -> u8 {
+    x.iter()
+        .fold(0i128, |a, &b| a.wrapping_add(b))
+        .rem_euclid(2) as u8
 }
 
 fn dist2(a: &[f64], b: &[f64]) -> f64 {
@@ -170,6 +278,17 @@ pub struct CvpCertificate {
 
 impl CvpCertificate {
     /// Independent verification against the query point.
+    ///
+    /// The checks run in `f64` with an absolute tolerance of `1e-9`:
+    /// membership of the certified point ([`Lattice::contains`], which has
+    /// the same tolerance), agreement between the stored `dist2` and the
+    /// recomputed squared distance, the covering-radius bound, and local
+    /// optimality against every root neighbour. A certificate whose
+    /// quantities differ by less than `1e-9` therefore verifies — including
+    /// a certificate whose point lies up to `1e-9` away from the lattice.
+    ///
+    /// The nearest-point procedure itself is exact; it is this verification
+    /// that is tolerance based.
     pub fn verify(&self, query: &[f64]) -> bool {
         if !self.lattice.contains(&self.point) {
             return false;
@@ -291,8 +410,8 @@ mod tests {
         for t in 0..total {
             let mut v = vec![0.0; d];
             let mut u = t;
-            for i in 0..d {
-                v[i] = (u % (2 * range + 1) - range) as f64 * 0.5;
+            for slot in v.iter_mut() {
+                *slot = (u % (2 * range + 1) - range) as f64 * 0.5;
                 u /= 2 * range + 1;
             }
             if lat.contains(&v) {
@@ -322,9 +441,15 @@ mod tests {
                 let eff: Vec<f64> = if matches!(lat, Lattice::A(_)) {
                     let mean = x.iter().sum::<f64>() / x.len() as f64;
                     x.iter().map(|v| v - mean).collect()
-                } else { x.clone() };
+                } else {
+                    x.clone()
+                };
                 let b = brute(lat, &eff, 6);
-                assert!((c.dist2 - b).abs() < 1e-9, "{lat:?} {x:?} {} vs brute {b}", c.dist2);
+                assert!(
+                    (c.dist2 - b).abs() < 1e-9,
+                    "{lat:?} {x:?} {} vs brute {b}",
+                    c.dist2
+                );
             }
         }
     }
@@ -339,7 +464,10 @@ mod tests {
             worst = worst.max(c.dist2.sqrt());
         }
         assert!(worst <= 1.0 + 1e-9, "covering radius violated: {worst}");
-        assert!(worst > 0.9, "suspiciously low worst-case {worst} (deep holes should be approached)");
+        assert!(
+            worst > 0.9,
+            "suspiciously low worst-case {worst} (deep holes should be approached)"
+        );
     }
     #[test]
     fn deep_hole_e8() {
