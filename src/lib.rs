@@ -1,6 +1,7 @@
 //! Root lattices A_n, D_n, E8: nearest-lattice-point quantization with
-//! checkable CVP certificates. Coordinates are `f64`; membership and
-//! certificate checks use a `1e-9` tolerance.
+//! checkable CVP certificates. Coordinates are `f64`; membership decisions
+//! are exact integer arithmetic over the rounded coordinates (i128), and
+//! certificate checks use a `1e-9` tolerance below the 2^53 scale guard.
 //!
 //! Root lattices are the densest, most symmetric lattices in low dimensions
 //! and the workhorses of vector quantization (E8 is provably the densest
@@ -15,15 +16,19 @@
 //!
 //! # Precision
 //!
-//! Everything here is `f64`. The *nearest-point procedure* is exact; the
-//! *checks* are tolerance based:
+//! Everything here is `f64`. The *nearest-point procedure* is exact (for
+//! inputs below the scale guard); the *checks* are tolerance based:
 //!
 //! - [`Lattice::contains`] treats a coordinate as an integer (or, for the
 //!   E8 coset, as a half-integer) when it lies within `1e-9` of one, so a
 //!   point less than `1e-9` away from the lattice is reported as contained.
 //! - [`CvpCertificate::verify`] compares the stored squared distance, the
 //!   covering radius and the local-optimality margins with an absolute
-//!   tolerance of `1e-9`.
+//!   tolerance of `1e-9`, and fails closed whenever any coordinate of the
+//!   point or query has magnitude at or above 2^53: an `f64` cannot
+//!   express unit steps there, so no distance claim is decidable at that
+//!   scale. Use [`Lattice::contains_exact`] / [`Lattice::contains_exact_half`]
+//!   for integer-domain decisions at any magnitude.
 //!
 //! For a tolerance-free membership decision use [`Lattice::contains_exact`]
 //! (integer points) and [`Lattice::contains_exact_half`] (half-integer
@@ -116,14 +121,18 @@ impl Lattice {
         let int = |v: f64| (v - v.round()).abs() < 1e-9;
         let half = |v: f64| ((v - 0.5) - (v - 0.5).round()).abs() < 1e-9;
         match self {
-            Lattice::A(_) => x.iter().all(|&v| int(v)) && x.iter().sum::<f64>().abs() < 1e-9,
-            Lattice::D(_) => {
-                x.iter().all(|&v| int(v)) && (x.iter().sum::<f64>().round() as i64) % 2 == 0
-            }
+            // The zero-sum and parity tests run on the EXACT integer sum of
+            // the rounded coordinates (i128), never on an f64 running sum:
+            // an f64 sum of integers at or above 2^53 silently drops low
+            // bits and would accept non-lattice points with a distance of
+            // 1.0, one billion times the documented tolerance.
+            Lattice::A(_) => x.iter().all(|&v| int(v)) && exact_int_sum(x) == Some(0),
+            Lattice::D(_) => x.iter().all(|&v| int(v)) && exact_int_parity(x) == Some(0),
             Lattice::E8 => {
                 let d8 = Lattice::D(8).contains(x);
                 let coset = x.iter().all(|&v| half(v))
-                    && ((x.iter().sum::<f64>() - 4.0).round() as i64) % 2 == 0;
+                    && exact_int_parity(&x.iter().map(|v| v - 0.5).collect::<Vec<f64>>()[..])
+                        == Some(0);
                 d8 || coset
             }
         }
@@ -206,13 +215,18 @@ fn dist2(a: &[f64], b: &[f64]) -> f64 {
 /// rounding error if parity is odd (Conway & Sloane).
 fn nearest_d(x: &[f64]) -> Vec<f64> {
     let mut y: Vec<f64> = x.iter().map(|v| v.round()).collect();
-    let parity = y.iter().sum::<f64>().round() as i64;
-    if parity % 2 != 0 {
-        // Flip coordinate where |x_i - y_i| is largest (cheapest parity fix).
+    // Exact parity of the rounded sum (never an f64 running sum).
+    let parity_odd = exact_int_parity(&y) == Some(1);
+    if parity_odd {
+        // Flip a flippable coordinate (|y| < 2^53, so +-1 is exact) with the
+        // largest rounding error: the cheapest parity fix. At least one
+        // flippable coordinate exists whenever the parity is odd, because
+        // every f64 integer at or above 2^53 is even and contributes 0.
         let (i, _) = x
             .iter()
             .zip(&y)
             .enumerate()
+            .filter(|&(_, (_, yj))| yj.abs() < 9_007_199_254_740_992.0)
             .max_by(|(_, (a, b)), (_, (c, d))| {
                 (*a - *b).abs().partial_cmp(&(*c - *d).abs()).unwrap()
             })
@@ -231,10 +245,21 @@ fn nearest_a(x: &[f64]) -> Vec<f64> {
     let x: Vec<f64> = x.iter().map(|v| v - mean).collect();
     let x = &x[..];
     let mut y: Vec<f64> = x.iter().map(|v| v.round()).collect();
-    let mut s = y.iter().sum::<f64>().round() as i64;
+    // Exact integer sum of the rounded coordinates; None (ambiguous) makes
+    // the correction impossible to certify, so the point is returned
+    // uncorrected and CvpCertificate::verify fails closed via contains.
+    let mut s: i64 = match exact_int_sum(&y) {
+        Some(v) if v.unsigned_abs() <= (i64::MAX as u128) => v as i64,
+        _ => return y,
+    };
     // Residual r_i = x_i - y_i in [-0.5, 0.5]. To decrease sum cheapest,
     // decrement coordinate with smallest residual (most negative first).
-    let mut order: Vec<usize> = (0..x.len()).collect();
+    let mut order: Vec<usize> = (0..x.len())
+        .filter(|&i| y[i].abs() < 9_007_199_254_740_992.0)
+        .collect();
+    if order.is_empty() {
+        return y;
+    }
     if s > 0 {
         order.sort_by(|&i, &j| (x[i] - y[i]).partial_cmp(&(x[j] - y[j])).unwrap());
         let mut k = 0;
@@ -293,6 +318,14 @@ impl CvpCertificate {
         if !self.lattice.contains(&self.point) {
             return false;
         }
+        // Scale guard: at coordinate magnitudes at or above 2^53 an f64
+        // cannot represent +-1 steps, so root-neighbor adds collapse onto
+        // the point itself and local optimality is not decidable from the
+        // f64 data. Such certificates fail closed rather than pretend.
+        let too_big = |v: &f64| v.abs() >= 9_007_199_254_740_992.0;
+        if self.point.iter().any(too_big) || query.iter().any(too_big) {
+            return false;
+        }
         // For A_n the certificate distance is measured from the projection
         // of the query onto the lattice hyperplane (see quantize docs).
         let projected: Vec<f64>;
@@ -319,6 +352,51 @@ impl CvpCertificate {
         }
         true
     }
+}
+
+/// Exact i128 value of a coordinate that is within 1e-9 of an integer, or
+/// `None` when no such integer is exactly recoverable (the coordinate
+/// magnitude exceeds the i128 window, so the f64 carries no exact integer).
+fn exact_int_coord(v: f64) -> Option<i128> {
+    let r = v.round();
+    if (v - r).abs() >= 1e-9 {
+        return None;
+    }
+    if r.abs() >= 1.701_411_834_604_692_3e38 {
+        // beyond i128::MAX magnitude: cast would saturate; be honest
+        return None;
+    }
+    Some(r as i128)
+}
+
+/// Exact integer sum of the rounded coordinates, or `None` when any
+/// coordinate is not within 1e-9 of an exactly recoverable integer.
+fn exact_int_sum(xs: &[f64]) -> Option<i128> {
+    let mut acc: i128 = 0;
+    for v in xs {
+        acc = acc.checked_add(exact_int_coord(*v)?)?;
+    }
+    Some(acc)
+}
+
+/// Parity of the exact integer sum of the rounded coordinates, or `None`
+/// when any coordinate is ambiguous. Note every f64-representable integer
+/// at or above 2^53 is even (the spacing there is 2), so parity is
+/// information the f64 carries perfectly; `None` only for i128-overflow
+/// magnitudes.
+fn exact_int_parity(xs: &[f64]) -> Option<i128> {
+    let mut acc: i128 = 0;
+    for v in xs {
+        let r = v.round();
+        if (v - r).abs() >= 1e-9 {
+            return None;
+        }
+        if r.abs() >= 1.701_411_834_604_692_3e38 {
+            return None;
+        }
+        acc = acc.wrapping_add(r as i128);
+    }
+    Some(acc.rem_euclid(2))
 }
 
 /// All roots (minimal vectors, norm^2 = 2) of the lattice.

@@ -4,6 +4,38 @@ All notable changes to `root-lattices` are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the crate
 follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-30
+
+### Fixed (unsoundness, disclosed)
+- **Membership and the parity correction ran through an f64 running sum.**
+  An f64 sum of integers at or above 2^53 drops the low bit, which
+  accepted points a full unit from the lattice — one billion times the
+  documented 1e-9 tolerance — and `quantize` emitted CVP certificates
+  with `dist2 = 0` for points that were not lattice points at all
+  (repro: `D(2).contains([2^53, 1])` was true; the certified point was
+  not in D2; `verify` returned true). The decisions now run on the exact
+  i128 sum of the rounded coordinates; ambiguous inputs (|x| >= 2^53 for
+  A_n zero-sum, |x| beyond i128 anywhere) fail closed.
+- **`CvpCertificate::verify` gains a scale guard**: at coordinate
+  magnitudes >= 2^53 an f64 cannot express +-1 steps, root-neighbor adds
+  collapse onto the point itself, and local optimality is not decidable
+  from f64 data; such certificates now verify=false (fail closed) rather
+  than pretending. Certificates below the guard are unaffected.
+
+### Changed (behaviour, disclosed)
+- `A(1).contains([1+5e-10, -1+5e-10])` flips false -> true: the f64
+  running sum landed just over the gate where the exact intended
+  integers sum to zero. Pinned by test; the tolerance band is unchanged.
+- README/rustdoc "the true nearest point" claims are now stated for
+  inputs below the scale guard; `quantize` may still return a point at
+  or above it (a genuine lattice member) but its certificate will not
+  verify, by design.
+
+### Added
+- `tests/p253_cert_soundness.rs` (8 tests): the exact-decision cases,
+  forged-certificate rejection, fail-closed boundary, and the
+  moderate-scale regression pin.
+
 ## [0.1.1] - 2026-12-30
 
 ### Fixed

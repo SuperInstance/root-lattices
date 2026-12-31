@@ -8,9 +8,12 @@ They are the most symmetric lattices in low dimensions; E8 is provably the
 densest sphere packing in 8-D (Viazovska 2016) and the classic vector
 quantizer. Nearest-point algorithms here are exact combinatorial procedures
 (rounding + parity correction, Conway & Sloane), not generic floating-point
-basis machinery — the lattice point returned is the true nearest point, so
-they can carry certificates. The *checks* around them run in f64 with a
-1e-9 tolerance; see [Precision](#precision).
+basis machinery — below the 2^53 scale guard the lattice point returned is
+the true nearest point, so they can carry certificates. Membership is
+decided by exact integer (i128) arithmetic over the rounded coordinates;
+the *checks* around them run in f64 with a 1e-9 tolerance, and any
+coordinate at or above 2^53 makes a certificate fail closed rather than
+claim a distance an f64 cannot express; see [Precision](#precision).
 
 ## Measured (examples/demo.rs, 100k random points each, certificate verified every time)
 | lattice | covering radius | worst observed | mean dist^2 | kissing number |
